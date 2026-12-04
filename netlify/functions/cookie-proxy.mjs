@@ -1,8 +1,9 @@
+
 // NullWeb Cookie Cloud reverse proxy
 // Netlify Function
 //
 // Required environment variable:
-// NULLWEB_API_ORIGIN=https://nullweb.org
+// NULLWEB_API_ORIGIN=https://api.nullweb.org
 //
 // Client endpoint:
 // /.netlify/functions/cookie-proxy?path=/api/cookie/save
@@ -12,12 +13,25 @@ const MAX_BODY_SIZE = 128 * 1024;
 const CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+    "Access-Control-Allow-Headers": "*",
     "Access-Control-Max-Age": "86400",
-    "Access-Control-Expose-Headers": "ETag",
+    "Access-Control-Expose-Headers": "*",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff"
 };
+
+// Headers that must not be forwarded between HTTP hops.
+const HOP_BY_HOP_HEADERS = new Set([
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "host"
+]);
 
 function respond(body, status = 200, extraHeaders = {}) {
     return new Response(body, {
@@ -33,9 +47,14 @@ function respond(body, status = 200, extraHeaders = {}) {
 async function readLimitedBody(request) {
     if (!request.body) return new Uint8Array();
 
-    const declaredLength = Number(request.headers.get("content-length"));
+    const declaredLength = Number(
+        request.headers.get("content-length")
+    );
 
-    if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_SIZE) {
+    if (
+        Number.isFinite(declaredLength) &&
+        declaredLength > MAX_BODY_SIZE
+    ) {
         throw new Error("BODY_TOO_LARGE");
     }
 
@@ -82,6 +101,35 @@ function allowedMethod(path, method) {
     return routes[path]?.includes(method) ?? false;
 }
 
+function getConnectionHeaders(headers) {
+    const value = headers.get("connection");
+
+    return value
+        ? value.split(",").map(header => header.trim().toLowerCase())
+        : [];
+}
+
+function copyHeaders(source, target, excluded = new Set()) {
+    const connectionHeaders = getConnectionHeaders(source);
+
+    for (const name of connectionHeaders) {
+        excluded.add(name);
+    }
+
+    for (const [name, value] of source) {
+        const normalized = name.toLowerCase();
+
+        if (
+            HOP_BY_HOP_HEADERS.has(normalized) ||
+            excluded.has(normalized)
+        ) {
+            continue;
+        }
+
+        target.append(name, value);
+    }
+}
+
 export default async (request) => {
     // Handle browser preflight.
     if (request.method === "OPTIONS") {
@@ -93,28 +141,38 @@ export default async (request) => {
 
     const requestUrl = new URL(request.url);
 
-    // Only accept the intended function endpoint.
-    if (requestUrl.pathname !== "/.netlify/functions/cookie-proxy") {
-        return respond(JSON.stringify({ error: "Not found" }), 404);
+    if (
+        requestUrl.pathname !==
+        "/.netlify/functions/cookie-proxy"
+    ) {
+        return respond(
+            JSON.stringify({ error: "Not found" }),
+            404
+        );
     }
 
     const path = requestUrl.searchParams.get("path");
     const method = request.method;
 
-    // Strict endpoint and method allowlist.
     if (!path || !allowedMethod(path, method)) {
-        return respond(JSON.stringify({
-            error: "Endpoint or method not allowed"
-        }), 405);
+        return respond(
+            JSON.stringify({
+                error: "Endpoint or method not allowed"
+            }),
+            405
+        );
     }
 
     // Validate the fixed upstream.
     const configuredOrigin = process.env.NULLWEB_API_ORIGIN;
 
     if (!configuredOrigin) {
-        return respond(JSON.stringify({
-            error: "Proxy is not configured"
-        }), 500);
+        return respond(
+            JSON.stringify({
+                error: "Proxy is not configured"
+            }),
+            500
+        );
     }
 
     let origin;
@@ -133,31 +191,31 @@ export default async (request) => {
             throw new Error("Invalid upstream origin");
         }
     } catch {
-        return respond(JSON.stringify({
-            error: "Invalid upstream configuration"
-        }), 500);
+        return respond(
+            JSON.stringify({
+                error: "Invalid upstream configuration"
+            }),
+            500
+        );
     }
 
-    // Build the upstream URL without accepting arbitrary destinations.
+    // Construct the upstream URL.
     const upstreamUrl = new URL(path, origin);
 
-    // Forward query parameters except our own routing parameter.
     for (const [key, value] of requestUrl.searchParams) {
         if (key !== "path") {
             upstreamUrl.searchParams.append(key, value);
         }
     }
 
-    // Forward only the headers the API actually needs.
+    // Forward all end-to-end request headers.
     const headers = new Headers();
 
-    for (const name of ["authorization", "content-type", "accept"]) {
-        const value = request.headers.get(name);
-
-        if (value) {
-            headers.set(name, value);
-        }
-    }
+    copyHeaders(
+        request.headers,
+        headers,
+        new Set(["content-length"])
+    );
 
     let body;
 
@@ -166,15 +224,21 @@ export default async (request) => {
             body = await readLimitedBody(request);
         } catch (error) {
             if (error.message === "BODY_TOO_LARGE") {
-                return respond(JSON.stringify({
-                    error: "Request body too large",
-                    maxSize: MAX_BODY_SIZE
-                }), 413);
+                return respond(
+                    JSON.stringify({
+                        error: "Request body too large",
+                        maxSize: MAX_BODY_SIZE
+                    }),
+                    413
+                );
             }
 
-            return respond(JSON.stringify({
-                error: "Unable to read request body"
-            }), 400);
+            return respond(
+                JSON.stringify({
+                    error: "Unable to read request body"
+                }),
+                400
+            );
         }
     }
 
@@ -187,62 +251,61 @@ export default async (request) => {
             signal: AbortSignal.timeout(15000)
         });
 
-        // Never follow redirects with an Authorization header.
-        if (upstream.status >= 300 && upstream.status < 400) {
-            return respond(JSON.stringify({
-                error: "Unexpected upstream redirect"
-            }), 502);
+        // Never forward credentials through redirects.
+        if (
+            upstream.status >= 300 &&
+            upstream.status < 400
+        ) {
+            return respond(
+                JSON.stringify({
+                    error: "Unexpected upstream redirect"
+                }),
+                502
+            );
         }
 
-        // Preserve useful response headers.
-        const responseHeaders = {};
+        // Preserve upstream response headers.
+        const responseHeaders = new Headers();
 
-        for (const name of [
-            "content-type",
-            "etag",
-            "last-modified",
-            "retry-after"
-        ]) {
-            const value = upstream.headers.get(name);
+        copyHeaders(
+            upstream.headers,
+            responseHeaders,
+            new Set()
+        );
 
-            if (value) {
-                responseHeaders[
-                    name.replace(/(^|-)([a-z])/g, (_, a, b) =>
-                        a + b.toUpperCase()
-                    )
-                ] = value;
+        // Apply proxy security and CORS headers.
+        for (const [name, value] of Object.entries(CORS_HEADERS)) {
+            responseHeaders.set(name, value);
+        }
+
+        // Preserve multiple Set-Cookie headers where supported.
+        if (typeof upstream.headers.getSetCookie === "function") {
+            responseHeaders.delete("set-cookie");
+
+            for (const cookie of upstream.headers.getSetCookie()) {
+                responseHeaders.append("Set-Cookie", cookie);
             }
         }
 
-        // Preserve upstream status and response body.
-        // Temporary diagnostics
-const responseText = await upstream.clone().text();
-
-console.log("Cookie proxy upstream:", {
-    status: upstream.status,
-    contentType: upstream.headers.get("content-type"),
-    server: upstream.headers.get("server"),
-    cfRay: upstream.headers.get("cf-ray"),
-    bodyPreview: responseText.slice(0, 300)
-});
-
-// Preserve upstream status and response body.
-const responseBody = [204, 205, 304].includes(upstream.status)
-    ? null
-    : upstream.body;
+        const responseBody = [
+            204,
+            205,
+            304
+        ].includes(upstream.status)
+            ? null
+            : upstream.body;
 
         return new Response(responseBody, {
             status: upstream.status,
-            headers: {
-                ...CORS_HEADERS,
-                ...responseHeaders
-            }
+            headers: responseHeaders
         });
 
     } catch {
-        // Do not expose upstream errors or credentials.
-        return respond(JSON.stringify({
-            error: "Cookie Cloud upstream unavailable"
-        }), 502);
+        return respond(
+            JSON.stringify({
+                error: "Cookie Cloud upstream unavailable"
+            }),
+            502
+        );
     }
 };
