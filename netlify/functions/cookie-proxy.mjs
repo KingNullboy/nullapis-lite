@@ -351,9 +351,9 @@
 			}
 		},
 
-		// Verify session (matches /api/cookie/me)
+		// Verify session (matches /api/cookiecloud/me)
 		async verifySession() {
-			const me = await this.request('/cookie/me');
+			const me = await this.request('/cookiecloud/me');
 
 			this.username = me.username;
 
@@ -365,10 +365,10 @@
 			return me;
 		},
 
-		// Cloud status (matches /api/cookie/status)
+		// Cloud status (matches /api/cookiecloud/status)
 		async refreshStatus() {
 			const status = await this.request(
-				'/cookie/status'
+				'/cookiecloud/status'
 			);
 
 			this.exists = status.exists;
@@ -390,9 +390,9 @@
 			return save;
 		},
 
-		// Upload save (matches /api/cookie/save)
+		// Upload save (matches /api/cookiecloud/save)
 		async uploadSnapshot(saveData, expectedRevision) {
-			return await this.request('/cookie/save', {
+			return await this.request('/cookiecloud/save', {
 				method: 'PUT',
 				body: JSON.stringify({
 					saveData,
@@ -401,10 +401,10 @@
 			});
 		},
 
-		// Download save (matches /api/cookie/save)
+		// Download save (matches /api/cookiecloud/save)
 		async downloadCloudSave() {
 			const cloud = await this.request(
-				'/cookie/save'
+				'/cookiecloud/save'
 			);
 
 			return {
