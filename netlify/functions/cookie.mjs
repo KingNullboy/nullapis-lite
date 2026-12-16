@@ -11,7 +11,8 @@ const HOP_BY_HOP_HEADERS = new Set([
     "upgrade",
     "host",
     "origin",
-    "referer"
+    "referer",
+    "x-http-method-override"
 ]);
 
 function getCorsHeaders(request) {
@@ -21,7 +22,7 @@ function getCorsHeaders(request) {
         ...(origin ? { "Access-Control-Allow-Origin": origin } : {}),
         "Access-Control-Allow-Credentials": "true",
         "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type",
+        "Access-Control-Allow-Headers": "Content-Type, X-HTTP-Method-Override",
         "Access-Control-Max-Age": "86400",
         "Vary": "Origin",
         "Cache-Control": "no-store",
@@ -135,7 +136,10 @@ export default async (request) => {
     }
 
     const path = requestUrl.searchParams.get("path");
-    const method = request.method;
+    const override = request.headers.get("x-http-method-override")?.toUpperCase();
+    const method = (request.method === "POST" && override === "PUT")
+        ? "PUT"
+        : request.method;
 
     if (!path || !allowedMethod(path, method)) {
         return respond(
