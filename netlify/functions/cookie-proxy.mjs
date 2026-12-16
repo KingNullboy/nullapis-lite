@@ -1,4 +1,3 @@
-
 // NullWeb Cookie Cloud reverse proxy
 // Netlify Function
 //
@@ -6,19 +5,9 @@
 // NULLWEB_API_ORIGIN=https://api.nullweb.org
 //
 // Client endpoint:
-// /.netlify/functions/cookie-proxy?path=/api/cookie/save
+// /cookie?path=/api/cookie/save
 
 const MAX_BODY_SIZE = 128 * 1024;
-
-const CORS_HEADERS = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "*",
-    "Access-Control-Max-Age": "86400",
-    "Access-Control-Expose-Headers": "*",
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff"
-};
 
 // Headers that must not be forwarded between HTTP hops.
 const HOP_BY_HOP_HEADERS = new Set([
@@ -33,11 +22,26 @@ const HOP_BY_HOP_HEADERS = new Set([
     "host"
 ]);
 
-function respond(body, status = 200, extraHeaders = {}) {
+function getCorsHeaders(request) {
+    const origin = request.headers.get("origin");
+
+    return {
+        ...(origin ? { "Access-Control-Allow-Origin": origin } : {}),
+        "Access-Control-Allow-Credentials": "true",
+        "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+        "Access-Control-Max-Age": "86400",
+        "Vary": "Origin",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff"
+    };
+}
+
+function respond(request, body, status = 200, extraHeaders = {}) {
     return new Response(body, {
         status,
         headers: {
-            ...CORS_HEADERS,
+            ...getCorsHeaders(request),
             "Content-Type": "application/json; charset=utf-8",
             ...extraHeaders
         }
@@ -94,8 +98,11 @@ async function readLimitedBody(request) {
 
 function allowedMethod(path, method) {
     const routes = {
+        "/api/cookie/me": ["GET"],
         "/api/cookie/status": ["GET"],
-        "/api/cookie/save": ["GET", "PUT", "DELETE"]
+        "/api/cookie/save": ["GET", "PUT", "DELETE"],
+        "/api/auth/login": ["POST"],
+        "/api/auth/logout": ["POST"]
     };
 
     return routes[path]?.includes(method) ?? false;
@@ -130,22 +137,27 @@ function copyHeaders(source, target, excluded = new Set()) {
     }
 }
 
+function rewriteSetCookie(cookie) {
+    return cookie
+        .replace(/;\s*Domain=[^;]+/gi, "")
+        .replace(/;\s*SameSite=[^;]+/gi, "")
+        + "; SameSite=None; Secure";
+}
+
 export default async (request) => {
     // Handle browser preflight.
     if (request.method === "OPTIONS") {
         return new Response(null, {
             status: 204,
-            headers: CORS_HEADERS
+            headers: getCorsHeaders(request)
         });
     }
 
     const requestUrl = new URL(request.url);
 
-    if (
-        requestUrl.pathname !==
-        "/.netlify/functions/cookie-proxy"
-    ) {
+    if (requestUrl.pathname !== "/cookie") {
         return respond(
+            request,
             JSON.stringify({ error: "Not found" }),
             404
         );
@@ -156,6 +168,7 @@ export default async (request) => {
 
     if (!path || !allowedMethod(path, method)) {
         return respond(
+            request,
             JSON.stringify({
                 error: "Endpoint or method not allowed"
             }),
@@ -168,6 +181,7 @@ export default async (request) => {
 
     if (!configuredOrigin) {
         return respond(
+            request,
             JSON.stringify({
                 error: "Proxy is not configured"
             }),
@@ -192,6 +206,7 @@ export default async (request) => {
         }
     } catch {
         return respond(
+            request,
             JSON.stringify({
                 error: "Invalid upstream configuration"
             }),
@@ -219,12 +234,13 @@ export default async (request) => {
 
     let body;
 
-    if (method === "PUT") {
+    if (method === "PUT" || method === "POST") {
         try {
             body = await readLimitedBody(request);
         } catch (error) {
             if (error.message === "BODY_TOO_LARGE") {
                 return respond(
+                    request,
                     JSON.stringify({
                         error: "Request body too large",
                         maxSize: MAX_BODY_SIZE
@@ -234,6 +250,7 @@ export default async (request) => {
             }
 
             return respond(
+                request,
                 JSON.stringify({
                     error: "Unable to read request body"
                 }),
@@ -257,6 +274,7 @@ export default async (request) => {
             upstream.status < 400
         ) {
             return respond(
+                request,
                 JSON.stringify({
                     error: "Unexpected upstream redirect"
                 }),
@@ -274,16 +292,16 @@ export default async (request) => {
         );
 
         // Apply proxy security and CORS headers.
-        for (const [name, value] of Object.entries(CORS_HEADERS)) {
+        for (const [name, value] of Object.entries(getCorsHeaders(request))) {
             responseHeaders.set(name, value);
         }
 
-        // Preserve multiple Set-Cookie headers where supported.
+        // Rewrite and preserve Set-Cookie headers for cross-origin usage.
         if (typeof upstream.headers.getSetCookie === "function") {
             responseHeaders.delete("set-cookie");
 
             for (const cookie of upstream.headers.getSetCookie()) {
-                responseHeaders.append("Set-Cookie", cookie);
+                responseHeaders.append("Set-Cookie", rewriteSetCookie(cookie));
             }
         }
 
@@ -302,10 +320,15 @@ export default async (request) => {
 
     } catch {
         return respond(
+            request,
             JSON.stringify({
                 error: "Cookie Cloud upstream unavailable"
             }),
             502
         );
     }
+};
+
+export const config = {
+    path: "/cookie"
 };
