@@ -1,15 +1,5 @@
-// NullWeb Cookie Cloud reverse proxy
-// Netlify Function
-//
-// Required environment variable:
-// NULLWEB_API_ORIGIN=https://api.nullweb.org
-//
-// Client endpoint:
-// /cookie?path=/cookiecloud/save
-
 const MAX_BODY_SIZE = 128 * 1024;
 
-// Headers that must not be forwarded between HTTP hops.
 const HOP_BY_HOP_HEADERS = new Set([
     "connection",
     "keep-alive",
@@ -19,7 +9,9 @@ const HOP_BY_HOP_HEADERS = new Set([
     "trailer",
     "transfer-encoding",
     "upgrade",
-    "host"
+    "host",
+    "origin",
+    "referer"
 ]);
 
 function getCorsHeaders(request) {
@@ -51,14 +43,8 @@ function respond(request, body, status = 200, extraHeaders = {}) {
 async function readLimitedBody(request) {
     if (!request.body) return new Uint8Array();
 
-    const declaredLength = Number(
-        request.headers.get("content-length")
-    );
-
-    if (
-        Number.isFinite(declaredLength) &&
-        declaredLength > MAX_BODY_SIZE
-    ) {
+    const declaredLength = Number(request.headers.get("content-length"));
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_SIZE) {
         throw new Error("BODY_TOO_LARGE");
     }
 
@@ -69,16 +55,13 @@ async function readLimitedBody(request) {
     try {
         while (true) {
             const { done, value } = await reader.read();
-
             if (done) break;
 
             total += value.byteLength;
-
             if (total > MAX_BODY_SIZE) {
                 await reader.cancel();
                 throw new Error("BODY_TOO_LARGE");
             }
-
             chunks.push(value);
         }
     } finally {
@@ -87,7 +70,6 @@ async function readLimitedBody(request) {
 
     const result = new Uint8Array(total);
     let offset = 0;
-
     for (const chunk of chunks) {
         result.set(chunk, offset);
         offset += chunk.byteLength;
@@ -108,31 +90,18 @@ function allowedMethod(path, method) {
     return routes[path]?.includes(method) ?? false;
 }
 
-function getConnectionHeaders(headers) {
-    const value = headers.get("connection");
-
-    return value
-        ? value.split(",").map(header => header.trim().toLowerCase())
-        : [];
-}
-
 function copyHeaders(source, target, excluded = new Set()) {
-    const connectionHeaders = getConnectionHeaders(source);
-
-    for (const name of connectionHeaders) {
-        excluded.add(name);
-    }
-
     for (const [name, value] of source) {
         const normalized = name.toLowerCase();
-
         if (
             HOP_BY_HOP_HEADERS.has(normalized) ||
-            excluded.has(normalized)
+            excluded.has(normalized) ||
+            normalized.startsWith("sec-") ||
+            normalized.startsWith("x-nf-") ||
+            normalized.startsWith("x-forwarded-")
         ) {
             continue;
         }
-
         target.append(name, value);
     }
 }
@@ -145,7 +114,6 @@ function rewriteSetCookie(cookie) {
 }
 
 export default async (request) => {
-    // Handle browser preflight.
     if (request.method === "OPTIONS") {
         return new Response(null, {
             status: 204,
@@ -155,10 +123,13 @@ export default async (request) => {
 
     const requestUrl = new URL(request.url);
 
-    if (requestUrl.pathname !== "/cookie") {
+    if (
+        requestUrl.pathname !== "/cookie" &&
+        requestUrl.pathname !== "/.netlify/functions/cookie"
+    ) {
         return respond(
             request,
-            JSON.stringify({ error: "Not found" }),
+            JSON.stringify({ error: "Not found", pathname: requestUrl.pathname }),
             404
         );
     }
@@ -170,91 +141,56 @@ export default async (request) => {
         return respond(
             request,
             JSON.stringify({
-                error: "Endpoint or method not allowed"
+                error: "Endpoint or method not allowed",
+                path,
+                method
             }),
             405
         );
     }
 
-    // Validate the fixed upstream.
     const configuredOrigin = process.env.NULLWEB_API_ORIGIN;
-
     if (!configuredOrigin) {
         return respond(
             request,
-            JSON.stringify({
-                error: "Proxy is not configured"
-            }),
+            JSON.stringify({ error: "Proxy is not configured (missing NULLWEB_API_ORIGIN)" }),
             500
         );
     }
 
     let origin;
-
     try {
         origin = new URL(configuredOrigin);
-
-        if (
-            origin.protocol !== "https:" ||
-            origin.username ||
-            origin.password ||
-            origin.pathname !== "/" ||
-            origin.search ||
-            origin.hash
-        ) {
+        if (origin.protocol !== "https:") {
             throw new Error("Invalid upstream origin");
         }
     } catch {
         return respond(
             request,
-            JSON.stringify({
-                error: "Invalid upstream configuration"
-            }),
+            JSON.stringify({ error: "Invalid upstream configuration" }),
             500
         );
     }
 
-    // Construct the upstream URL.
     const upstreamUrl = new URL(path, origin);
-
     for (const [key, value] of requestUrl.searchParams) {
         if (key !== "path") {
             upstreamUrl.searchParams.append(key, value);
         }
     }
 
-    // Forward all end-to-end request headers.
     const headers = new Headers();
-
-    copyHeaders(
-        request.headers,
-        headers,
-        new Set(["content-length"])
-    );
+    copyHeaders(request.headers, headers, new Set(["content-length"]));
 
     let body;
-
     if (method === "PUT" || method === "POST") {
         try {
             body = await readLimitedBody(request);
         } catch (error) {
-            if (error.message === "BODY_TOO_LARGE") {
-                return respond(
-                    request,
-                    JSON.stringify({
-                        error: "Request body too large",
-                        maxSize: MAX_BODY_SIZE
-                    }),
-                    413
-                );
-            }
-
             return respond(
                 request,
-                JSON.stringify({
-                    error: "Unable to read request body"
-                }),
-                400
+                JSON.stringify({ error: error.message === "BODY_TOO_LARGE" ? "Request body too large" : "Unable to read request body" }),
+                error.message === "BODY_TOO_LARGE" ? 413 : 400
             );
         }
     }
@@ -268,61 +204,53 @@ export default async (request) => {
             signal: AbortSignal.timeout(15000)
         });
 
-        // Never forward credentials through redirects.
-        if (
-            upstream.status >= 300 &&
-            upstream.status < 400
-        ) {
+        if (upstream.status >= 300 && upstream.status < 400) {
             return respond(
                 request,
                 JSON.stringify({
-                    error: "Unexpected upstream redirect"
+                    error: "Unexpected upstream redirect",
+                    status: upstream.status,
+                    location: upstream.headers.get("location")
                 }),
                 502
             );
         }
 
-        // Preserve upstream response headers.
         const responseHeaders = new Headers();
+        copyHeaders(upstream.headers, responseHeaders, new Set(["content-encoding", "content-length"]));
 
-        copyHeaders(
-            upstream.headers,
-            responseHeaders,
-            new Set()
-        );
-
-        // Apply proxy security and CORS headers.
         for (const [name, value] of Object.entries(getCorsHeaders(request))) {
             responseHeaders.set(name, value);
         }
 
-        // Rewrite and preserve Set-Cookie headers for cross-origin usage.
         if (typeof upstream.headers.getSetCookie === "function") {
             responseHeaders.delete("set-cookie");
-
             for (const cookie of upstream.headers.getSetCookie()) {
                 responseHeaders.append("Set-Cookie", rewriteSetCookie(cookie));
             }
         }
 
-        const responseBody = [
-            204,
-            205,
-            304
-        ].includes(upstream.status)
-            ? null
-            : upstream.body;
+        const rawText = await upstream.text();
+        const responseBody = rawText || JSON.stringify({
+            upstreamStatus: upstream.status,
+            upstreamUrl: upstreamUrl.toString(),
+            note: "Upstream returned an empty body"
+        });
+
+        if (!rawText) {
+            responseHeaders.set("Content-Type", "application/json; charset=utf-8");
+        }
 
         return new Response(responseBody, {
             status: upstream.status,
             headers: responseHeaders
         });
-
-    } catch {
+    } catch (err) {
         return respond(
             request,
             JSON.stringify({
-                error: "Cookie Cloud upstream unavailable"
+                error: "Cookie Cloud upstream unavailable",
+                detail: err.message
             }),
             502
         );
