@@ -11,8 +11,7 @@ const HOP_BY_HOP_HEADERS = new Set([
     "upgrade",
     "host",
     "origin",
-    "referer",
-    "x-http-method-override"
+    "referer"
 ]);
 
 function getCorsHeaders(request) {
@@ -22,7 +21,7 @@ function getCorsHeaders(request) {
         ...(origin ? { "Access-Control-Allow-Origin": origin } : {}),
         "Access-Control-Allow-Credentials": "true",
         "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, X-HTTP-Method-Override",
+        "Access-Control-Allow-Headers": "Content-Type",
         "Access-Control-Max-Age": "86400",
         "Vary": "Origin",
         "Cache-Control": "no-store",
@@ -136,8 +135,8 @@ export default async (request) => {
     }
 
     const path = requestUrl.searchParams.get("path");
-    const override = request.headers.get("x-http-method-override")?.toUpperCase();
-    const method = (request.method === "POST" && override === "PUT")
+    const methodOverride = requestUrl.searchParams.get("method")?.toUpperCase();
+    const method = (request.method === "POST" && methodOverride === "PUT")
         ? "PUT"
         : request.method;
 
@@ -178,7 +177,7 @@ export default async (request) => {
 
     const upstreamUrl = new URL(path, origin);
     for (const [key, value] of requestUrl.searchParams) {
-        if (key !== "path") {
+        if (key !== "path" && key !== "method") {
             upstreamUrl.searchParams.append(key, value);
         }
     }
@@ -193,7 +192,11 @@ export default async (request) => {
         } catch (error) {
             return respond(
                 request,
-                JSON.stringify({ error: error.message === "BODY_TOO_LARGE" ? "Request body too large" : "Unable to read request body" }),
+                JSON.stringify({
+                    error: error.message === "BODY_TOO_LARGE"
+                        ? "Request body too large"
+                        : "Unable to read request body"
+                }),
                 error.message === "BODY_TOO_LARGE" ? 413 : 400
             );
         }
