@@ -5,7 +5,7 @@
 // NULLWEB_API_ORIGIN=https://api.nullweb.org
 //
 // Client endpoint:
-// /cookie?path=/api/cookiecloud/save
+// /cookie?path=/cookiecloud/save
 
 const MAX_BODY_SIZE = 128 * 1024;
 
@@ -98,11 +98,11 @@ async function readLimitedBody(request) {
 
 function allowedMethod(path, method) {
     const routes = {
-        "/api/cookiecloud/me": ["GET"],
-        "/api/cookiecloud/status": ["GET"],
-        "/api/cookiecloud/save": ["GET", "PUT", "DELETE"],
-        "/api/auth/login": ["POST"],
-        "/api/auth/logout": ["POST"]
+        "/cookiecloud/me": ["GET"],
+        "/cookiecloud/status": ["GET"],
+        "/cookiecloud/save": ["GET", "PUT", "DELETE"],
+        "/auth/login": ["POST"],
+        "/auth/logout": ["POST"]
     };
 
     return routes[path]?.includes(method) ?? false;
